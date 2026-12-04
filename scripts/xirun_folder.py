@@ -343,6 +343,60 @@ def get_edges(corr_type='smu', bin_type='lin'):
     raise ValueError('corr_type must be one of ["smu", "rppi", "theta"]')
 
 
+def maybe_downsample_randoms(region, min_ratio=200., min_data=1500, **catalog_kwargs):
+    """
+    Uniformly downsample the saved randoms files of one region so that N_randoms / N_data (unweighted row counts,
+    summed over the random files) is min_ratio, never lower. If a downsample is needed, the random files are
+    overwritten on disk with the reduced version. Nothing is done if the ratio is already <= min_ratio.
+    Should be called on a single process only.
+    """
+    import zlib
+    import fitsio
+
+    data_fn = io.catalog_fn(ctype='clustering', name='data', region=region, **catalog_kwargs)
+    ran_fns = io.catalog_fn(ctype='clustering', name='randoms', region=region, **catalog_kwargs)
+    if not ran_fns or not os.path.isfile(data_fn):
+        return
+    if not all(fn.endswith('.fits') for fn in ran_fns):
+        logger.warning('Random downsampling only supports .fits files; skipping region {}.'.format(region))
+        return
+
+    with fitsio.FITS(data_fn) as fits:
+        ndata = fits[1].get_nrows()
+    if ndata < min_data:
+        return # will be skipped as too small anyway
+    nrans = []
+    for fn in ran_fns:
+        with fitsio.FITS(fn) as fits:
+            if len(fits) != 2:
+                logger.warning('{} has extra HDUs; skipping random downsampling.'.format(fn))
+                return
+            nrans.append(fits[1].get_nrows())
+    ntot = sum(nrans)
+    ntarget = int(np.ceil(min_ratio * ndata))
+    if ntot <= ntarget:
+        logger.info('Region {}: randoms/data = {:.1f} <= {:.0f}; no downsampling.'.format(region, ntot / ndata, min_ratio))
+        return
+    frac = ntarget / ntot
+
+    for fn, nran in zip(ran_fns, nrans):
+        nkeep = min(nran, int(np.ceil(frac * nran)))
+        rng = np.random.default_rng()
+        idx = np.sort(rng.choice(nran, size=nkeep, replace=False))
+        table, header = fitsio.read(fn, ext=1, header=True)
+        header.add_record({'name': 'RANSUB', 'value': True, 'comment': 'uniformly downsampled randoms'})
+        header.add_record({'name': 'NRANORIG', 'value': int(nran), 'comment': 'rows before downsampling'})
+        tmp_fn = '{}.tmp{}'.format(fn, os.getpid())
+        try:
+            fitsio.write(tmp_fn, table[idx], header=header, clobber=True)
+            os.replace(tmp_fn, fn)
+        finally:
+            if os.path.exists(tmp_fn):
+                os.remove(tmp_fn)
+        logger.info('Region {}: downsampled {} from {} to {} rows (data rows {}; randoms/data {:.1f} -> {:.1f}).'.format(
+            region, os.path.basename(fn), nran, nkeep, ndata, nran / ndata, nkeep / ndata))
+
+
 def corr_fn(file_type='npy', region='', tracer='ELG', tracer2=None, recon_dir='n',rec_type=False, weight_type='default', bin_type='lin', njack=0, nradjack=0, nrandoms=8, split_randoms_above=10, out_dir='.', wang=None, rpcut=None, thetacut=None):
     if tracer2: tracer += '_' + tracer2
     if rec_type: tracer += '_' + rec_type
@@ -398,6 +452,8 @@ if __name__ == '__main__':
     parser.add_argument('--rpcut', help='apply the rp-cut', type=float, default=None)
     parser.add_argument('--thetacut', help='apply the theta-cut (more up-to-date fibre collision correction), standard: 0.05', type=float, default=None)
     parser.add_argument('--nreal', help='number of realizations for bitweights', type=int, default=129)
+    parser.add_argument('--downsample_randoms', help='uniformly downsample the random files so that N_ran/N_data (unweighted, per region) equals --min_ran_ratio; OVERWRITES the random files on disk', type=str, default='n', choices=['y', 'n'])
+    parser.add_argument('--min_ran_ratio', help='ratio of random to data rows never to be gone below when downsampling randoms', type=float, default=200.)
     setup_logging()
     args = parser.parse_args()
 
@@ -495,10 +551,10 @@ if __name__ == '__main__':
 
         if args.select is not None and args.select == '2p': # for mag and SFvsQ only samples
             if 'SHAPE_R' in subsample or 'LOGMSTAR' in subsample or 'LOGMSTAR' in subsample or 'LOGSSFR' in subsample or 'HALPHA_EW' in subsample or 'DN4000' in subsample or 'G_R_BEST' in subsample or 'ABS_MAG_R' in subsample or 'c9050' in subsample:
-                logger.info(f"Skipping tracer {tracer_full} as it does not match the selection criteria.")
+                #logger.info(f"Skipping tracer {tracer_full} as it does not match the selection criteria.")
                 continue
         elif args.select is not None and args.select not in subsample:
-            logger.info(f"Skipping tracer {tracer_full} as it does not match the selection criteria.")
+            #logger.info(f"Skipping tracer {tracer_full} as it does not match the selection criteria.")
             continue
 
         logger.info(f"Processing tracer {tracer_full}.")
@@ -507,6 +563,12 @@ if __name__ == '__main__':
         base_file_kwargs = dict(tracer=tracer_full, tracer2=tracer2, recon_dir=args.recon_dir,rec_type=args.rec_type, weight_type=args.weight_type, bin_type=bintype_str, njack=args.njack, nradjack=args.nradjack, nrandoms=args.nran, split_randoms_above=args.split_ran_above, rpcut=args.rpcut, thetacut=args.thetacut)
         
         for region in regions:
+
+            if args.downsample_randoms == 'y':
+                if mpicomm is None or mpicomm.rank == mpiroot:
+                    maybe_downsample_randoms(region, min_ratio=args.min_ran_ratio, nrandoms=args.nran, **catalog_kwargs)
+                if mpicomm is not None:
+                    mpicomm.Barrier() # wait for downsampling to finish on head node before continuing
 
             wang = None
             for corr_type in args.corr_type:
